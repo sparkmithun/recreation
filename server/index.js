@@ -1,14 +1,15 @@
 import express from "express"
 import cors from "cors"
 import crypto from "crypto"
-import db from "./db.js"
+import { ObjectId } from "mongodb"
+import { connectToDatabase, getDb } from "./db.js"
 import { GAMES, SLOTS } from "../shared/games.js"
 
 const app = express()
 app.use(cors())
 app.use(express.json())
 
-const PORT = 3001
+const PORT = Number(process.env.PORT || 3001)
 
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString("hex")
@@ -23,9 +24,13 @@ function verifyPassword(password, storedHash) {
   return crypto.timingSafeEqual(Buffer.from(candidate), Buffer.from(hash))
 }
 
-function createSession(userId) {
+async function createSession(userId) {
   const token = crypto.randomBytes(32).toString("hex")
-  db.prepare("INSERT INTO sessions (token, user_id) VALUES (?, ?)").run(token, userId)
+  await getDb().collection("sessions").insertOne({
+    token,
+    user_id: String(userId),
+    created_at: new Date().toISOString(),
+  })
   return token
 }
 
@@ -35,26 +40,35 @@ function getBearerToken(req) {
   return auth.slice(7).trim()
 }
 
-function requireAuth(req, res, next) {
+async function requireAuth(req, res, next) {
   const token = getBearerToken(req)
   if (!token) {
     return res.status(401).json({ error: "Unauthorized" })
   }
 
-  const row = db
-    .prepare(
-      `SELECT users.id, users.name, users.email
-       FROM sessions
-       JOIN users ON users.id = sessions.user_id
-       WHERE sessions.token = ?`
-    )
-    .get(token)
-
-  if (!row) {
+  const session = await getDb().collection("sessions").findOne({ token })
+  if (!session?.user_id) {
     return res.status(401).json({ error: "Unauthorized" })
   }
 
-  req.user = row
+  let userId
+  try {
+    userId = new ObjectId(session.user_id)
+  } catch {
+    return res.status(401).json({ error: "Unauthorized" })
+  }
+
+  const user = await getDb().collection("users").findOne({ _id: userId })
+
+  if (!user) {
+    return res.status(401).json({ error: "Unauthorized" })
+  }
+
+  req.user = {
+    id: user._id.toString(),
+    name: user.name,
+    email: user.email,
+  }
   req.sessionToken = token
   next()
 }
@@ -72,7 +86,7 @@ app.get("/api/config", (_req, res) => {
   res.json({ games: GAMES, slots: SLOTS })
 })
 
-app.post("/api/auth/register", (req, res) => {
+app.post("/api/auth/register", async (req, res) => {
   const { name, email, password } = req.body || {}
   const displayName = String(name || "").trim()
   const normalizedEmail = String(email || "").trim().toLowerCase()
@@ -88,43 +102,42 @@ app.post("/api/auth/register", (req, res) => {
     return res.status(400).json({ error: "Password must be at least 6 characters" })
   }
 
-  const exists = db
-    .prepare("SELECT id FROM users WHERE email = ?")
-    .get(normalizedEmail)
+  const exists = await getDb().collection("users").findOne({ email: normalizedEmail })
   if (exists) {
     return res.status(409).json({ error: "Email is already registered" })
   }
 
-  const info = db
-    .prepare("INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)")
-    .run(displayName, normalizedEmail, hashPassword(rawPassword))
+  const info = await getDb().collection("users").insertOne({
+    name: displayName,
+    email: normalizedEmail,
+    password_hash: hashPassword(rawPassword),
+    created_at: new Date().toISOString(),
+  })
 
   const user = {
-    id: Number(info.lastInsertRowid),
+    id: info.insertedId.toString(),
     name: displayName,
     email: normalizedEmail,
   }
-  const token = createSession(user.id)
+  const token = await createSession(user.id)
   res.status(201).json({ token, user })
 })
 
-app.post("/api/auth/login", (req, res) => {
+app.post("/api/auth/login", async (req, res) => {
   const { email, password } = req.body || {}
   const normalizedEmail = String(email || "").trim().toLowerCase()
   const rawPassword = String(password || "")
 
-  const userRow = db
-    .prepare("SELECT id, name, email, password_hash FROM users WHERE email = ?")
-    .get(normalizedEmail)
+  const userRow = await getDb().collection("users").findOne({ email: normalizedEmail })
 
   if (!userRow || !verifyPassword(rawPassword, userRow.password_hash)) {
     return res.status(401).json({ error: "Invalid email or password" })
   }
 
-  const token = createSession(userRow.id)
+  const token = await createSession(userRow._id.toString())
   res.json({
     token,
-    user: { id: userRow.id, name: userRow.name, email: userRow.email },
+    user: { id: userRow._id.toString(), name: userRow.name, email: userRow.email },
   })
 })
 
@@ -132,40 +145,51 @@ app.get("/api/auth/me", requireAuth, (req, res) => {
   res.json({ user: req.user })
 })
 
-app.post("/api/auth/logout", requireAuth, (req, res) => {
-  db.prepare("DELETE FROM sessions WHERE token = ?").run(req.sessionToken)
+app.post("/api/auth/logout", requireAuth, async (req, res) => {
+  await getDb().collection("sessions").deleteOne({ token: req.sessionToken })
   res.json({ ok: true })
 })
 
 // Get all bookings for a specific date.
-app.get("/api/bookings", requireAuth, (req, res) => {
+app.get("/api/bookings", requireAuth, async (req, res) => {
   const { date } = req.query
   if (!date) {
     return res.status(400).json({ error: "Missing 'date' query parameter" })
   }
-  const rows = db
-    .prepare(
-      `SELECT
-         bookings.id,
-         bookings.game_id,
-         bookings.court,
-         bookings.date,
-         bookings.start_time,
-         bookings.end_time,
-         bookings.player,
-         bookings.user_id,
-         users.name AS owner_name
-       FROM bookings
-       LEFT JOIN users ON users.id = bookings.user_id
-       WHERE bookings.date = ?
-       ORDER BY bookings.start_time`
-    )
-    .all(date)
+
+  const bookings = await getDb()
+    .collection("bookings")
+    .find({ date: String(date) })
+    .sort({ start_time: 1 })
+    .toArray()
+
+  const userIds = Array.from(new Set(bookings.map((b) => b.user_id).filter(Boolean)))
+  const users = userIds.length
+    ? await getDb()
+        .collection("users")
+        .find({ _id: { $in: userIds.map((id) => new ObjectId(id)) } })
+        .toArray()
+    : []
+
+  const userMap = new Map(users.map((u) => [u._id.toString(), u.name]))
+
+  const rows = bookings.map((b) => ({
+    id: b._id.toString(),
+    game_id: b.game_id,
+    court: b.court,
+    date: b.date,
+    start_time: b.start_time,
+    end_time: b.end_time,
+    player: b.player,
+    user_id: b.user_id ?? null,
+    owner_name: b.user_id ? userMap.get(b.user_id) || null : null,
+  }))
+
   res.json(rows)
 })
 
 // Create a booking for a slot.
-app.post("/api/bookings", requireAuth, (req, res) => {
+app.post("/api/bookings", requireAuth, async (req, res) => {
   const { game_id, court, date, start_time, player } = req.body || {}
 
   // Basic validation.
@@ -196,33 +220,31 @@ app.post("/api/bookings", requireAuth, (req, res) => {
   }
 
   try {
-    const info = db
-      .prepare(
-        `INSERT INTO bookings (game_id, court, date, start_time, end_time, user_id, player)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(game_id, courtNum, date, slot.start, slot.end, req.user.id, name)
+    const info = await getDb().collection("bookings").insertOne({
+      game_id,
+      court: courtNum,
+      date,
+      start_time: slot.start,
+      end_time: slot.end,
+      user_id: req.user.id,
+      player: name,
+      created_at: new Date().toISOString(),
+    })
 
-    const row = db
-      .prepare(
-        `SELECT
-           bookings.id,
-           bookings.game_id,
-           bookings.court,
-           bookings.date,
-           bookings.start_time,
-           bookings.end_time,
-           bookings.player,
-           bookings.user_id,
-           users.name AS owner_name
-         FROM bookings
-         LEFT JOIN users ON users.id = bookings.user_id
-         WHERE bookings.id = ?`
-      )
-      .get(info.lastInsertRowid)
+    const row = {
+      id: info.insertedId.toString(),
+      game_id,
+      court: courtNum,
+      date,
+      start_time: slot.start,
+      end_time: slot.end,
+      player: name,
+      user_id: req.user.id,
+      owner_name: req.user.name,
+    }
     res.status(201).json(row)
   } catch (err) {
-    if (String(err.message).includes("UNIQUE")) {
+    if (err && err.code === 11000) {
       return res.status(409).json({ error: "That slot is already booked" })
     }
     res.status(500).json({ error: "Failed to create booking" })
@@ -230,31 +252,37 @@ app.post("/api/bookings", requireAuth, (req, res) => {
 })
 
 // Cancel / free a booking.
-app.delete("/api/bookings/:id", requireAuth, (req, res) => {
-  const id = Number(req.params.id)
-  if (!Number.isInteger(id)) {
+app.delete("/api/bookings/:id", requireAuth, async (req, res) => {
+  const id = String(req.params.id)
+  if (!ObjectId.isValid(id)) {
     return res.status(400).json({ error: "Invalid booking id" })
   }
 
-  const booking = db
-    .prepare("SELECT id, user_id FROM bookings WHERE id = ?")
-    .get(id)
+  const booking = await getDb().collection("bookings").findOne({ _id: new ObjectId(id) })
 
   if (!booking) {
     return res.status(404).json({ error: "Booking not found" })
   }
 
-  if (booking.user_id == null || Number(booking.user_id) !== Number(req.user.id)) {
+  if (booking.user_id == null || String(booking.user_id) !== String(req.user.id)) {
     return res
       .status(403)
       .json({ error: "Only the user who booked this slot can cancel it" })
   }
 
-  const info = db.prepare("DELETE FROM bookings WHERE id = ?").run(id)
-  if (info.changes === 0) return res.status(404).json({ error: "Booking not found" })
+  const info = await getDb().collection("bookings").deleteOne({ _id: new ObjectId(id) })
+  if (info.deletedCount === 0) return res.status(404).json({ error: "Booking not found" })
   res.json({ ok: true })
 })
 
-app.listen(PORT, () => {
-  console.log(`🎮 Recreation API running at http://localhost:${PORT}`)
+async function startServer() {
+  await connectToDatabase()
+  app.listen(PORT, () => {
+    console.log(`🎮 Recreation API running at http://localhost:${PORT}`)
+  })
+}
+
+startServer().catch((err) => {
+  console.error("Failed to start server", err)
+  process.exit(1)
 })

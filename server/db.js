@@ -1,54 +1,33 @@
-import Database from "better-sqlite3"
-import { fileURLToPath } from "url"
-import path from "path"
-import fs from "fs"
+import "dotenv/config"
+import { MongoClient } from "mongodb"
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const dataDir = path.join(__dirname, "data")
+const MONGO_URI = process.env.MONGO_URI || "mongodb://127.0.0.1:27017"
+const MONGO_DB_NAME = process.env.MONGO_DB_NAME || "siemens_recreation_manager"
 
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true })
+let client = null
+let db = null
+
+export async function connectToDatabase() {
+  if (db) return db
+
+  client = new MongoClient(MONGO_URI)
+  await client.connect()
+  db = client.db(MONGO_DB_NAME)
+
+  await Promise.all([
+    db.collection("users").createIndex({ email: 1 }, { unique: true }),
+    db.collection("sessions").createIndex({ token: 1 }, { unique: true }),
+    db
+      .collection("bookings")
+      .createIndex({ game_id: 1, court: 1, date: 1, start_time: 1 }, { unique: true }),
+  ])
+
+  return db
 }
 
-const db = new Database(path.join(dataDir, "recreation.db"))
-db.pragma("journal_mode = WAL")
-
-db.exec(`
-  CREATE TABLE IF NOT EXISTS users (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    name          TEXT    NOT NULL,
-    email         TEXT    NOT NULL UNIQUE,
-    password_hash TEXT    NOT NULL,
-    created_at    TEXT    NOT NULL DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS sessions (
-    token      TEXT PRIMARY KEY,
-    user_id    INTEGER NOT NULL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-  );
-
-  CREATE TABLE IF NOT EXISTS bookings (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    game_id    TEXT    NOT NULL,
-    court      INTEGER NOT NULL,
-    date       TEXT    NOT NULL,         -- YYYY-MM-DD
-    start_time TEXT    NOT NULL,         -- HH:MM
-    end_time   TEXT    NOT NULL,         -- HH:MM
-    user_id    INTEGER,
-    player     TEXT    NOT NULL,
-    created_at TEXT    NOT NULL DEFAULT (datetime('now')),
-    UNIQUE(game_id, court, date, start_time),
-    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL
-  );
-`)
-
-// Lightweight migration for existing databases created before ownership support.
-const bookingColumns = db.prepare("PRAGMA table_info(bookings)").all()
-const hasUserIdColumn = bookingColumns.some((c) => c.name === "user_id")
-if (!hasUserIdColumn) {
-  db.exec("ALTER TABLE bookings ADD COLUMN user_id INTEGER")
+export function getDb() {
+  if (!db) {
+    throw new Error("Database not initialized. Call connectToDatabase() first.")
+  }
+  return db
 }
-
-export default db

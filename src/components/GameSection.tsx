@@ -10,7 +10,7 @@ interface GameSectionProps {
   isToday: boolean
   isClosedDay: boolean
   nowMinutes: number
-  currentUserId: number
+  currentUserId: string
   onBook: (court: number, slot: Slot) => void
   onCancel: (booking: Booking) => void
 }

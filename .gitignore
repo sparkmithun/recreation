@@ -6,5 +6,5 @@ dist-ssr
 !.vscode/extensions.json
 .DS_Store
 *.log
-server/data/*.db
-server/data/*.db-journal
+.env
+.env.*

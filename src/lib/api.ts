@@ -13,19 +13,19 @@ export interface Slot {
 }
 
 export interface Booking {
-  id: number
+  id: string
   game_id: string
   court: number
   date: string
   start_time: string
   end_time: string
   player: string
-  user_id: number | null
+  user_id: string | null
   owner_name?: string | null
 }
 
 export interface AuthUser {
-  id: number
+  id: string
   name: string
   email: string
 }
@@ -92,7 +92,7 @@ export async function createBooking(payload: {
   )
 }
 
-export async function deleteBooking(id: number): Promise<void> {
+export async function deleteBooking(id: string): Promise<void> {
   await handle(
     await fetch(`/api/bookings/${id}`, {
       method: "DELETE",
